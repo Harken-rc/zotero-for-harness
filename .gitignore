@@ -1,0 +1,6 @@
+.cache/
+.runtime/
+env.sh
+deepseek-harness/
+papers/
+rag_corpus/
