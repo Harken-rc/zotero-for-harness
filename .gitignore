@@ -4,3 +4,8 @@ env.sh
 deepseek-harness/
 papers/
 rag_corpus/
+# 本机依赖缓存
+.pnpm-store/
+
+# 本机编辑器设置
+.vscode/
