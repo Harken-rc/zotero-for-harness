@@ -1,0 +1,17 @@
+{
+    "extends": "../deepseek-harness/tsconfig.base.json",
+    "compilerOptions": {
+        "composite": false,
+        "incremental": false,
+        "noEmit": true,
+        "typeRoots": [
+            "../deepseek-harness/node_modules/@types"
+        ]
+    },
+    "include": ["src/**/*.ts"],
+    "references": [
+        {"path": "../deepseek-harness/vendor/cordis"},
+        {"path": "../deepseek-harness/packages/core/tools"},
+        {"path": "../deepseek-harness/packages/llm/llm"}
+    ]
+}

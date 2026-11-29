@@ -9,3 +9,5 @@ rag_corpus/
 
 # 本机编辑器设置
 .vscode/
+*.tsbuildinfo
+.DS_Store
