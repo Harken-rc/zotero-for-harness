@@ -70,8 +70,14 @@ def render_pdf_page(
     pdf_sha256: str | None = None,
     dpi: int = 200,
 ) -> list[TextContent | ImageContent]:
-    """Render a full PDF page or a cropped region as PNG.
-    Omit bbox for a full page. For a crop, provide bbox = (x0, y0, x1, y1) in PDF points, not image pixels, and the matching pdf_sha256. Cropping rotated pages is not supported. dpi applies only to crops and must be at least 72. Higher DPI is allowed only when each output edge remains within 2048 pixels."""
+    """Render a PDF page or crop as PNG; returns source metadata and image.
+
+    pdf_page is 1-based PDF order, not a printed page label.
+    Omit bbox for a full page; dpi affects crops only.
+    For crops, use known (x0,y0,x1,y1) PDF-point coordinates and matching
+    pdf_sha256. The region must be inside an unrotated page.
+    Crop dpi >= 72; each output edge <= 2048 pixels.
+    """
     # 复用已有函数，检查附件归属并读取本机 PDF。
     source, content = read_pdf_attachment(item_key, attachment_key)
     fingerprint = sha256(content).hexdigest()
@@ -138,7 +144,13 @@ def save_visual_page(
     markdown: str,
     note: str = "",
 ) -> dict[str, object]:
-    """保存单页自动转写及来源，不覆盖已有结果。"""
+    """Save automatic full-page Markdown with source and error notes.
+
+    Use the matching PDF hash and 1-based page. model identifies the actual
+    transcription model; never invent it. Put known errors/unreadable passages
+    in note. Crop-only text is not a full-page cache.
+    Returns created/reused, visual_id and visual_path; existing files stay intact.
+    """
     if not markdown.strip() or not model.strip():
         raise ValueError("转写内容和模型名称不能为空")
     # 复用附件读取，并确认转写对应同一个 PDF 版本。
@@ -191,7 +203,12 @@ def find_visual_pages(
     pdf_page: int,
     model: str,
 ) -> dict[str, object]:
-    """Find cached transcriptions for the current PDF version, page and model; return Markdown, provenance and notes."""
+    """Look up cached page transcriptions; does not call a model.
+
+    pdf_page is 1-based PDF order. model selects a known transcription model ID.
+    Returns hit/miss, current PDF hash, full Markdown, visual_id and notes.
+    A cache hit is automatic transcription, not a new inspection of the image.
+    """
     if not model.strip():
         raise ValueError("模型名称不能为空")
     # 读取当前附件，取得它现在的内容指纹。
@@ -228,7 +245,7 @@ def find_visual_pages(
             and record["model"] == model
             and record["parser"] == "dsh-page-markdown-v1"
         ):
-            # 查找时只返回摘要，不把所有候选全文塞给模型。
+            # 返回匹配记录的完整转写、来源和备注。
             matches.append({
                 **record,
                 "visual_id": visual_id,

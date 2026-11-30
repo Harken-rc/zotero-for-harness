@@ -35,7 +35,14 @@ def accept_expansion(
     return True
 
 def start_expansion_session(candidate_id: str, seed_score: float,) -> dict[str, object]:
-    """从已登记候选恢复问题和来源，创建等待评分的会话。"""
+    """Register a retrieved body sentence with its supplied seed score.
+
+    candidate_id: from retrieve_pdf; expires after MCP server restart.
+    seed_score: finite semantic relevance in (0,1], separate from BM25.
+    Restores the saved question and source. Returns session_id, revision,
+    current evidence and same-page adjacent windows; no second seed-score call.
+    Use this tool when adjancent context is needed; direct sentence citations need no session.
+    """
     # 调试阶段遇到非法评分立即报错。
     if not isfinite(seed_score) or not 0 < seed_score <=1:
         raise ValueError("初始评分必须大于0、不超过1的有限数值")
@@ -78,6 +85,8 @@ def start_expansion_session(candidate_id: str, seed_score: float,) -> dict[str, 
         "item_key": corpus["item_key"],
         "attachment_key": corpus["attachment_key"],
         "title": corpus["title"],
+        "doi": corpus["doi"],
+        "pdf_sha256": corpus["pdf_sha256"],
         "page_count": corpus["page_count"],
     }
     text = source["text"]
@@ -182,6 +191,18 @@ def get_expansion_windows(session_id: str, session: dict) -> dict[str,object]:
         # 直接读取 Python 保存的分数。
         "initial_score": session["initial_score"],
         "previous_score": session["previous_score"],
+        "evidence": {
+            "evidence_id": f"{session_id}:{session['revision']}",
+            "library": source["library"],
+            "item_key": source["item_key"],
+            "attachment_key": source["attachment_key"],
+            "corpus_id": source["corpus_id"],
+            "pdf_sha256": source["pdf_sha256"],
+            "title": source["title"],
+            "doi": source["doi"],
+            "pdf_page": source["pdf_page"],
+            **windows[0],
+        },
         "windows": windows,
     }
 
@@ -199,7 +220,17 @@ def submit_expansion_score(
         "unclear", # 暂时无法明确判断。
     ]
 ) -> dict[str, object]:
-    """提交一个候选评分，接受则扩大窗口，拒绝则停止该方向。"""
+    """Score one returned previous/next window; return decision and updated windows.
+
+    Use the latest revision as expected_revision; submit sequentially.
+    candidate_score: finite [0,1] relevance of the whole window to the saved question.
+    topic_relation concerns the window; added_value concerns the added sentence.
+    Scores must exceed 95% of both seed and last accepted scores.
+    An unrelated topic or redundant/unrelated addition rejects the window;
+    unclear is currently allowed.
+    Every valid submission uses one of 4 steps and changes revision/evidence_id,
+    even if rejected. Rejection stops that direction.
+    """
     session = expansion_session.get(session_id)
     if session is None:
         raise ValueError("会话不存在，请重新创建会话")
@@ -399,7 +430,16 @@ def retrieve_pdf(
     question: str,
     top_k: int = 5,
 ) -> dict[str, object]:
-    """按 Zotero 编号准备 PDF 语料和索引，再检索正文句子。"""
+    """Retrieve sentence candidates from one PDF, building or reusing its index.
+
+    item_key/attachment_key: keys from search_library_metadata.
+    question: complete user question with references resolved; fixed scoring task.
+    query: nonempty BM25 keywords; may be translated or rewritten.
+    top_k: positive result limit (default 5).
+    Returns matches with candidate_id, text, BM25 score and page/sentence locations,
+    plus title, DOI, PDF hash and corpus/index statuses.
+    Selected sentences can be cited by candidate_id; start a session only for more context.
+    """
     if not question.strip():
         raise ValueError("完整问题不能为空")
     if not query.strip():
@@ -428,6 +468,9 @@ def retrieve_pdf(
         **result,
         "item_key": corpus["item_key"],
         "attachment_key": corpus["attachment_key"],
+        "title": corpus["title"],
+        "doi": corpus["doi"],
+        "pdf_sha256": corpus["pdf_sha256"],
         "corpus_status": corpus["status"],
         "index_status": index_status,
     }

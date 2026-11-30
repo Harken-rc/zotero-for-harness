@@ -6,7 +6,8 @@
         "noEmit": true,
         "typeRoots": [
             "../deepseek-harness/node_modules/@types"
-        ]
+        ],
+        "rewriteRelativeImportExtensions": false,
     },
     "include": ["src/**/*.ts"],
     "references": [

@@ -136,7 +136,13 @@ def list_pdf__attachments(item_key: str) ->dict[str,object]:
 
 
 def search_library_metadata(query: str, top_k: int = 5) -> dict[str,object]:
-    """用英文关键词检索当前个人库的标题、摘要和标签。"""
+    """Search Zotero titles, abstracts and tags with BM25; does not read PDFs.
+
+    query: nonempty English keywords or title text; not an item-key lookup.
+    top_k: positive result limit (default 5). This is not exact-title matching.
+    Returns counts and matches with title, DOI, item_key and attachment_keys.
+    Use returned keys to retrieve PDF content.
+    """
     query_for_search = query.strip()
     if not query_for_search:
         raise ValueError("检索词不能为空")

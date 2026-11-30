@@ -2,6 +2,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-agent'
+import { createUserMessage } from '../../deepseek-harness/packages/llm/llm/src/message.ts'
+import { checkAnswerCitations} from './citations.ts'
+declare module '@deepseek-ai/dsh-llm' {
+    interface MessageSourceMap {
+        'zotero-rag': {kind: 'zotero-rag'}
+    }
+}
 export const name = 'zotero-rag';
 export const inject = ["tools", "systemPrompt"];
 export function apply(ctx: Context) {
@@ -11,15 +18,39 @@ export function apply(ctx: Context) {
         retrievals: number
         sessions: number
         renders: number
+        answerCheckSent: boolean
+        candidatesById: Map<string, unknown>,
+        evidenceBySession: Map<string, unknown>,
+        answerText: string,
+        observed: Set<'zotero' | 'metadata' | 'visual'>,
     }>()
 
-    ctx.on('agent/pre-step',({agent, turn},next) => {
+    ctx.on('agent/pre-step',({agent, turn,},next) => {
         if (budgets.get(agent)?.turn !== turn) {
-            budgets.set(agent, {turn, retrievals: 0, sessions: 0, renders: 0})
+            budgets.set(agent, {turn, retrievals: 0, sessions: 0, renders: 0, answerCheckSent: false, observed: new Set(), candidatesById: new Map(), evidenceBySession: new Map(), answerText: '',})
         }
         return next()
     })
+    ctx.on('agent/assistant-stream', ({agent, frame}) => {
+        const budget = budgets.get(agent)
+        if (budget === undefined) return
+        if (frame.type === 'start') {
+            budget.answerText = ''
+            return
+        }
+        if (
+            frame.type == 'chunk' && frame.chunk.type === 'block-end' && frame.chunk.block.type === 'text'
+        ) {
+            budget.answerText += (budget.answerText ? '\n' : '') + frame.chunk.block.text
+        }
+    })
     ctx.on('tools/pre-execute', async (exec, next) => {
+        const budget = exec.agent ===undefined
+        ? undefined
+        :budgets.get(exec.agent)
+        if (budget !== undefined && exec.name.startsWith('mcp__zotero__')) {
+            budget.observed.add('zotero')
+        }
         // 只数底层调用，避免插件入口与内部调用重复计数。
         const field = exec.name === 'mcp__zotero__retrieve_pdf'
         ? 'retrievals'
@@ -29,7 +60,6 @@ export function apply(ctx: Context) {
                 ? 'renders'
                 : undefined
         if (field === undefined || exec.agent === undefined) return next()
-        const budget = budgets.get(exec.agent)
         if (budget === undefined) {
             return {kind: 'deny', reason: 'RAG turn budget is not initialized.'}
         }
@@ -44,26 +74,96 @@ export function apply(ctx: Context) {
         budget[field] += 1
         return next()
     })
+    ctx.on('tools/result', (exec, result) => {
+        if (exec.agent === undefined || result.isError) return
+        if (
+            exec.name !== 'mcp__zotero__retrieve_pdf' && exec.name !== 'mcp__zotero__start_expansion_session' && exec.name !== 'mcp__zotero__submit_expansion_score' && exec.name !== 'mcp__zotero__search_library_metadata' && exec.name !== 'mcp__zotero__render_pdf_page' && exec.name !== 'mcp__zotero__find_visual_pages'
+        ) return
+        const budget = budgets.get(exec.agent)
+        if (budget === undefined) return
+        const value = result.value
+        if (value === null || typeof value !== 'object' || Array.isArray(value)) return
+        if (exec.name === 'mcp__zotero__render_pdf_page') {
+            if (result.content.some(block => block.type === 'image' && block.offloaded !== true)) {
+                budget.observed.add('visual')
+            }
+            return
+        }
+        const data = value.structuredContent
+        if (data === null ||typeof data !== 'object' || Array.isArray(data)) return
+        if (exec.name === 'mcp__zotero__search_library_metadata') {
+            if (data.source_kind === 'zotero_metadata') {
+                budget.observed.add('metadata')
+            }
+            return
+        }
+        if (exec.name === 'mcp__zotero__find_visual_pages') {
+            if (data.status === 'hit' && Array.isArray(data.matches) && data.matches.some(match => match !== null && typeof match === 'object' && !Array.isArray(match) && typeof match.markdown === 'string' && match.markdown.trim().length > 0)){
+                budget.observed.add('visual')
+            }
+            return            
+        }
+        if (exec.name === 'mcp__zotero__retrieve_pdf') {
+            if (!Array.isArray(data.matches)) return 
+            for (const match of data.matches) {
+                if (match === null || typeof match !== 'object' || Array.isArray(match)) continue
+                if (typeof match.candidate_id !== 'string' || typeof match.text !== 'string') continue
+                const metadata = match.metadata
+                if (metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) continue
+                budget.candidatesById.set(match.candidate_id, {
+                    ...metadata,
+                    kind: 'candidate',
+                    evidence_id: match.candidate_id,
+                    text: match.text,
+                    title: data.title,
+                    doi: data.doi,
+                    pdf_sha256: data.pdf_sha256,
+                    start_sentence: metadata.sentence_number,
+                    end_sentence: metadata.sentence_number,
+                })
+            }
+            return
+        }
+        
+        if (typeof data.session_id !== 'string' || data.evidence == undefined) return
+        budget.evidenceBySession.set(data.session_id, data.evidence) 
+    })
+    ctx.on('agent/turn-stopping', ({agent, turn, signal}) => {
+        const budget = budgets.get(agent)
+        if (signal.aborted || budget === undefined || budget.turn !== turn) return
+        if (!budget.observed.has('zotero')) return
+        const sources = [
+            ...budget.candidatesById.values(),
+            ...budget.evidenceBySession.values(),
+        ]
+        const error = checkAnswerCitations(budget.answerText, {sources, observed: budget.observed,})
+        if (error === undefined) {
+            ctx.logger.info('RAG source declaration andtext citation checks passed.')
+            return
+        }
+        if (budget.answerCheckSent) {
+            ctx.logger.warn('RAG citation check did not pass after one correction: '+ error)
+            return
+        }
+        budget.answerCheckSent = true
+        ctx.logger.warn('RAG answer check requested one correction: ' + error)
+        agent.steer(createUserMessage({
+            source: {kind: 'zotero-rag'},
+            content: [{
+                type: 'text',
+                text: error + 'Correct the answer using already returned sources and the basis/citations contract in the system prompt. If no usable evidence supports a content answer, report the limitation and use basis none with an empty citations array. Do not run new searches or bypass budgets. This is the only automatic correction for this turn.'
+            }],
+        }))
+    })
     ctx.systemPrompt.section({
         name: 'zotero-rag: workflow',
         order: 100,
         interpolate: false,
         text: [
-            'For questions that require evidence from the user\'s Zotero papers, use this workflow when the RAG tools are available. Respect explicit user limits and stop request.',
-            'USE mcp__zotero__search_library_metadata with suitable English keywords or the supplied paper title to identify relevant papers, then mcp__zotero__retrieve_pdf to recall sentence candidates.',
-            'Assess candidates against the full user question. Select useful body evidence; exclude title-only text and standalone citation or reference entries. Inline citations do not disqualify body text.',
-            'Score the selected seed against the full user question on a 0-to-1 relevance scale, separate from BM25. Do not start expansion if the seed is irrelevant.',
-            'Call mcp__zotero__start_expansion_session with candidate_id and seed_score only. The result includes the initial score, current window, and adjancent candidate; no separate initial-score submission is needed.',
-            'Evaluate one previous or next candidate window against the full question on the same relevance scale. Call mcp__zotero__submit_expansion_score with session_id, the latest revision as expected_revision, kind, candidate_score, topic_relation, and added_value.',
-            'Read decision for the acceptance result and windows for the updated context. windows[0] is the accepted current window; the remaining windows are unaccpeted candidates. Use the returned windows dorectly; no separate window-fetch call is needed.',
-            'Stop at finished, no_candidates or step_limit_reached. A budget stop does not establish an optimal window.',
-            'Answer from the final accepted current window, citing paper title, DOI, PDF page page and sentence range with supporting source text. Do not count unaccepted candidates or neighboring sentences as retained evidence. Label ant separately sourced evidence explicitly.',
-            'Report insufficient evidence when needed. Do not claim to have inspected figures unless actually returned them.',
-            'Use visual reading only when the question requires exact symbols, figures or layout that extracted text cannot reliably provide.',
-            'Before rendering, call mcp__zotero__find_visual_pages if a transcription model identifier is explicitly available. Use that identifier; never invent one. On a usable cache hit, reuse the returned Markdown and preserve its provenance and notes.',
-            'Cached transcriptions are automatic readings, not verified originals. Apply error notes to the affected passages. Never describe a recorded transcription error as equivalent notation.',
-            'If cached text answers the question and the required passages are not marked incorrect or unreadable, answer from the cache without rendering. State that the original image was not checked again. Render only when required details are missing, affected by an error note, or the user expalicitly requests image verification; specify the intened pdf_page.',
-            'For crops, use PDF-point coordinates from an available source and the matching PDF fingerprint; do not guess coordinates. Otherwise render the full page. Do not save a crop-only transcription as a full-page cache.'
+           'Task: For Zotero questions, use this loaded workflow. Resolve references and keep the user\'s scope fixed. Pursue dependencies only to answer that scope. Follow tool descriptions for operation details.',
+           'Decisions: Use body evidence for content claims; titles and references locate papers. Retrieve or expand for a specific missing point. Shell may supplement calculations or diagnosis while respecting retrieval budgets. For needed visual details, check cache when its model ID is known, then render if needed. Preserve error notes and distinguish cached transcription from image inspection.',
+           'Assessment: Continuous coverage anchors: 0 unrelated; .25 topic only; .5 partial answer; .75 main points with important gaps; 1 covers requested points. Scores are not truth probabilities.Finish when a scoped answer is supported, no useful next step remains, or budgets end. Separate supported and unresolved parts. Report search limits rather than asserting that the paper or literature has no answer.',
+           'Answer: Give source titles and available DOIs. Map [1], [2] to citations array order. Identify visual sources and interpretations. End Zotero-tool answers with a fenced json block:{"basis":"text","citations":[{"evidence_id":"...","quote":"...","pdf_page":1,"start_sentence":1,"end_sentence":1}]} basis: text=PDF text, visual=images/cache, mixed=both, metadata=bibliographic facts, none=insufficient content evidence. text/mixed require citations; others use [].For direct text, evidence_id is candidate_id and the range is that sentence. For expanded text, use latest evidence_id and full current range. Use one entry per source window/page and a short contiguous quote. Copy actual source values; end at this block.', 
         ].join('\n')
     })
 }
