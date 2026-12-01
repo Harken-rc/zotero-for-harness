@@ -15,7 +15,7 @@ import nltk.data
 from nltk.tokenize.punkt import PunktSentenceTokenizer, load_punkt_params
 from mcp.types import ImageContent, TextContent
 from mcp.server.mcpserver.exceptions import ToolError
-
+from tempfile import NamedTemporaryFile
 
 # 使用当前环境中 LlamaIndex 已附带的英文分句数据。
 nltk_cache = str(files("llama_index.core") / "_static" / "nltk_cache")
@@ -30,12 +30,11 @@ parameters = load_punkt_params(punkt_model)
 parameters.abbrev_types.update({"e.g", "i.e"})
 # 创建分句器。
 sentence_tokenizer = PunktSentenceTokenizer(parameters)
-def read_pdf_attachment(
+def resolve_pdf_attachment(
         item_key: str,
         attachment_key: str,
-) -> tuple[dict[str, object], bytes]:
-    """读取本机 PDF 附件的来源信息和二进制内容。"""
-    source = read_abstract(item_key)
+) -> tuple[dict[str, object], Path]:
+    """Validate the attachment and return its source metadata and local PDF path."""
     attachment = zot.item(attachment_key)
     data = attachment["data"]
     if (
@@ -43,8 +42,20 @@ def read_pdf_attachment(
         or data.get("contentType") != "application/pdf"
     ):
         raise TypeError("传入的key必须是PDF附件")
-    if data.get("parentItem") != source["item_key"]:
-        raise ValueError("改附件不属于指定论文")
+    parent_key = data.get("parentItem")
+    if parent_key:
+        source = read_abstract(item_key)
+        if parent_key != source["item_key"]:
+            raise ValueError("该附件不属于指定论文")
+    elif item_key == attachment["key"]:
+        source = {
+            "library": "0",
+            "item_key": attachment["key"],
+            "title": data.get("title") or "",
+            "doi": data.get("DOI", ""),
+        }
+    else:
+        raise ValueError("该附件不属于指定论文")
     client = zot.client
     if client is None:
         raise RuntimeError("zotero客户端未创建")
@@ -58,8 +69,16 @@ def read_pdf_attachment(
     file_url = urlsplit(response.headers["Location"])
     if file_url.scheme != "file" or file_url.netloc not in ("", "localhost"):
         raise ValueError("zotero返回的不是本机文件地址")
-    content = Path(unquote(file_url.path)).read_bytes()
-    return {**source, "attachment_key": canonical_key}, content
+    path = Path(unquote(file_url.path))
+    return {**source, "attachment_key": canonical_key}, path
+
+def read_pdf_attachment(
+        item_key: str,
+        attachment_key: str,
+) -> tuple[dict[str, object], bytes]:
+    """Read a local PDF attachment and return its source metadata and raw bytes."""
+    source, path = resolve_pdf_attachment(item_key, attachment_key)
+    return source, path.read_bytes()
     
 def render_pdf_page(
     item_key: str,
@@ -265,7 +284,29 @@ def build_pdf_corpus(
 ) ->dict[str, object]:
     """保存整篇本机 PDF 的逐页原文和句子位置，不覆盖已有文件。"""
     # 整篇处理使用同一次读取取得的 PDF 字节。
-    source, content = read_pdf_attachment(item_key, attachment_key)
+    source, pdf_path = resolve_pdf_attachment(item_key, attachment_key)
+    stat = pdf_path.stat()
+    cache_key = {
+        "version": 1,
+        "file": [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns],
+        "title": source["title"],
+        "doi": source["doi"],
+        "pymupdf": pymupdf.VersionBind,
+        "nltk": nltk.__version__,
+    }
+    ref_path = CORPUS_DIR.parent / "corpus_refs" / (
+        f'{source["item_key"]}--{source["attachment_key"]}.json'
+    )
+    try:
+        ref = json.loads(ref_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        ref = None
+    if isinstance(ref, dict) and ref.get("cache_key") == cache_key:
+        summary = ref["summary"]
+        corpus_path = CORPUS_DIR / f'{summary["corpus_id"]}.json'
+        if corpus_path.is_file():
+            return {**summary, "status": "reused", "corpus_path": str(corpus_path)}
+    content = pdf_path.read_bytes()
     pages = []
     sentence_count = 0
     with pymupdf.open(stream=content, filetype="pdf") as document:
@@ -325,14 +366,28 @@ def build_pdf_corpus(
             raise ValueError("已有语料文件内容不一致，请检查文件")
         status = "reused"
     # 只返回构建摘要，避免将整篇正文塞进对话。
-    return {
+    summary = {
         "status": status,
         "corpus_id": corpus_id,
         "corpus_path": str(output_path),
         "item_key": source["item_key"],
         "attachment_key": source["attachment_key"],
+        "title": corpus["title"],
+        "doi": corpus["doi"],
         "pdf_sha256": corpus["pdf_sha256"],
         "page_count": len(pages),
         "sentence_count": sentence_count,
     }
+    ref_path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(
+        mode = "w", encoding= "utf-8", dir = ref_path.parent, delete = False
+    ) as stream:
+        temp_path = Path(stream.name)
+        try:
+            json.dump({"cache_key": cache_key, "summary": summary}, stream)
+            stream.close()
+            temp_path.replace(ref_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+    return summary
 

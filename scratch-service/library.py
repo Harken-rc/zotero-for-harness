@@ -56,7 +56,8 @@ def prepare_library_records(
             "item_key": key,
             "record_kind": "standalone_pdf" if item_type =="attachment" else "bibliographic",
             "item_type": item_type,
-            "title": data.get("title") or data.get("filename", ""),
+            "title": data.get("title") or "",
+            "filename": data.get("filename") or "",
             "doi": data.get("DOI", ""),
             "abstract": data.get("abstractNote", ""),
             "tags": [tag["tag"] for tag in data.get("tags", [])],
@@ -136,12 +137,11 @@ def list_pdf__attachments(item_key: str) ->dict[str,object]:
 
 
 def search_library_metadata(query: str, top_k: int = 5) -> dict[str,object]:
-    """Search Zotero titles, abstracts and tags with BM25; does not read PDFs.
+    """Search Zotero titles, abstracts, and tags for bibliographic lookup.
 
-    query: nonempty English keywords or title text; not an item-key lookup.
-    top_k: positive result limit (default 5). This is not exact-title matching.
-    Returns counts and matches with title, DOI, item_key and attachment_keys.
-    Use returned keys to retrieve PDF content.
+    For topic questions or PDF text discovery, call search_zotero_pdf_index first.
+    Use this tool for bibliographic questions or to locate a known paper that
+    the saved PDF index did not find. Returns titles, DOIs, and PDF attachment keys.
     """
     query_for_search = query.strip()
     if not query_for_search:
@@ -154,7 +154,7 @@ def search_library_metadata(query: str, top_k: int = 5) -> dict[str,object]:
     for paper in papers:
         # 每个书目或独立PDF建立一条检索记录。
         text = "\n".join([
-            paper["title"],
+            paper["title"] or paper["filename"],
             paper["abstract"],
             " ".join(paper["tags"]),
         ]).strip()
@@ -175,28 +175,28 @@ def search_library_metadata(query: str, top_k: int = 5) -> dict[str,object]:
             metadata = metadata,
             excluded_embed_metadata_keys = list(metadata),
         ))
-        if not nodes:
-            raise ValueError("文库中没有可检索的标题、摘要或标签")
-        retriever = BM25Retriever.from_defaults(
-            nodes = nodes,
-            similarity_top_k = min(top_k, len(nodes)),
-            language = "en",
-        )
-        matches = []
-        for result in retriever.retrieve(query_for_search):
-            if result.score is None:
-                raise ValueError("BM25未返回分数")
-            score = float(result.score)
-            if not isfinite(score):
-                raise ValueError("BM25分数必须是有限数值")
-            if score <= 0:
-                continue
-            matches.append({
-                "rank": len(matches) + 1,
-                "score": score,
-                "text": result.node.get_content(),
-                "metadata": result.node.metadata,
-            })
+    if not nodes:
+        raise ValueError("文库中没有可检索的标题、摘要或标签")
+    retriever = BM25Retriever.from_defaults(
+        nodes = nodes,
+        similarity_top_k = min(top_k, len(nodes)),
+        language = "en",
+    )
+    matches = []
+    for result in retriever.retrieve(query_for_search):
+        if result.score is None:
+            raise ValueError("BM25未返回分数")
+        score = float(result.score)
+        if not isfinite(score):
+            raise ValueError("BM25分数必须是有限数值")
+        if score <= 0:
+            continue
+        matches.append({
+            "rank": len(matches) + 1,
+            "score": score,
+            "text": result.node.get_content(),
+            "metadata": result.node.metadata,
+        })
     return {
         "source_kind": "zotero_metadata",
         "query": query,

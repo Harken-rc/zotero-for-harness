@@ -151,7 +151,13 @@ export function apply(ctx: Context) {
             source: {kind: 'zotero-rag'},
             content: [{
                 type: 'text',
-                text: error + 'Correct the answer using already returned sources and the basis/citations contract in the system prompt. If no usable evidence supports a content answer, report the limitation and use basis none with an empty citations array. Do not run new searches or bypass budgets. This is the only automatic correction for this turn.'
+                text: [error,
+                    'Correct the answer using only already returned sources. Answer only what the user asked. End with a fenced json block.',
+                    'For PDF text, use {"basis": "text", "citations": [{"evidence_id": "<actual ID>", "quote": "<short verbatim excerpt>", "pdf_page": 1, "start_sentence": 1, "end_sentence": 1}]}.',
+                    'Copy the actual page and sentence range. For a direct sentence, put its candidate_id in evidence_id. For expanded text, use the latest evidence_id. Copy a short contiguous quote verbatim.',
+                    'For text plus visual evidence, use basis "mixed" with the same citation fields. For visual-only, metadata-only, or insufficient evidence, use basis "visual", "metadata", or "none", respectively, with an empty citations array.',
+                    'Do not run new searches or bypass budgets. This is the only automatic correction for this turn.',
+                ].join(' ')
             }],
         }))
     })
@@ -161,7 +167,7 @@ export function apply(ctx: Context) {
         interpolate: false,
         text: [
            'Task: For Zotero questions, use this loaded workflow. Resolve references and keep the user\'s scope fixed. Pursue dependencies only to answer that scope. Follow tool descriptions for operation details.',
-           'Decisions: Use body evidence for content claims; titles and references locate papers. Retrieve or expand for a specific missing point. Shell may supplement calculations or diagnosis while respecting retrieval budgets. For needed visual details, check cache when its model ID is known, then render if needed. Preserve error notes and distinguish cached transcription from image inspection.',
+           'Decisions: For topic or keyword questions about the Zotero library, start with search_zotero_pdf_index using a short keyword query. If the exact attachment is already known, retrieve it directly. Start with the strongest candidate and use retrieve_pdf for citable text. Retrieve another PDF, expand a window, or render a page only to answer a specific remaining question. Stop when the evidence covers what the user asked. Shell may supplement calculations or diagnosis. For needed visual details, check the cache when its model ID is known, then render if needed.',
            'Assessment: Continuous coverage anchors: 0 unrelated; .25 topic only; .5 partial answer; .75 main points with important gaps; 1 covers requested points. Scores are not truth probabilities.Finish when a scoped answer is supported, no useful next step remains, or budgets end. Separate supported and unresolved parts. Report search limits rather than asserting that the paper or literature has no answer.',
            'Answer: Give source titles and available DOIs. Map [1], [2] to citations array order. Identify visual sources and interpretations. End Zotero-tool answers with a fenced json block:{"basis":"text","citations":[{"evidence_id":"...","quote":"...","pdf_page":1,"start_sentence":1,"end_sentence":1}]} basis: text=PDF text, visual=images/cache, mixed=both, metadata=bibliographic facts, none=insufficient content evidence. text/mixed require citations; others use [].For direct text, evidence_id is candidate_id and the range is that sentence. For expanded text, use latest evidence_id and full current range. Use one entry per source window/page and a short contiguous quote. Copy actual source values; end at this block.', 
         ].join('\n')

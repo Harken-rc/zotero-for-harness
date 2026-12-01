@@ -11,6 +11,10 @@ from documents import (
     save_visual_page,
     find_visual_pages,
 )
+from keyword_index import (build_zotero_pdf_index, search_zotero_pdf_index)
+
+
+
 
 
 
@@ -24,7 +28,8 @@ mcp.tool()(render_pdf_page)
 mcp.tool()(save_visual_page)
 mcp.tool()(find_visual_pages)
 mcp.tool()(retrieve_pdf)
-
+mcp.tool()(build_zotero_pdf_index)
+mcp.tool()(search_zotero_pdf_index)
 
 
 
