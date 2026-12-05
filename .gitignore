@@ -11,3 +11,16 @@ rag_corpus/
 .vscode/
 *.tsbuildinfo
 .DS_Store
+
+# Python and JavaScript dependencies and generated files
+.venv/
+venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local credentials (keep public examples)
+.env
+.env.*
+!.env.example

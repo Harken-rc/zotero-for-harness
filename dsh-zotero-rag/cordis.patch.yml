@@ -1,0 +1,20 @@
+- insert:
+  - id: zotero-rag-workflow
+    name: ./workflow.ts
+  - id: zotero-rag-mcp
+    name: '@deepseek-ai/dsh-mcp-client'
+    config:
+      serverName: zotero
+      transport: stdio
+      command: !!js "process.env.ZOTERO_RAG_PYTHON || 'python'"
+      cwd: !!js >-
+        process.getBuiltinModule('node:path').resolve(
+          process.getBuiltinModule('node:path').dirname(
+            process.getBuiltinModule('node:module')
+              .createRequire(baseUrl)
+              .resolve('dsh-zotero-rag/package.json')
+          ),
+          '..'
+        )
+      args:
+        - scratch-service/mcp_server.py

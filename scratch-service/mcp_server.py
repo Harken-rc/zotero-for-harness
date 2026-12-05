@@ -1,6 +1,7 @@
 from mcp.server import MCPServer
 
 from library import search_library_metadata
+from glossary import extract_zotero_abstract_abbreviations
 from evidence import (
     retrieve_pdf,
     start_expansion_session,
@@ -30,7 +31,7 @@ mcp.tool()(find_visual_pages)
 mcp.tool()(retrieve_pdf)
 mcp.tool()(build_zotero_pdf_index)
 mcp.tool()(search_zotero_pdf_index)
-
+mcp.tool()(extract_zotero_abstract_abbreviations)
 
 
 

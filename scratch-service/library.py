@@ -1,7 +1,8 @@
 from math import isfinite
+from re import fullmatch
 from typing import Any
 from pyzotero import Zotero
-from llama_index.core.schema import BaseNode, TextNode
+from llama_index.core.schema import BaseNode, TextNode, NodeWithScore
 from llama_index.retrievers.bm25 import BM25Retriever
 
 
@@ -61,6 +62,7 @@ def prepare_library_records(
             "doi": data.get("DOI", ""),
             "abstract": data.get("abstractNote", ""),
             "tags": [tag["tag"] for tag in data.get("tags", [])],
+            "collection_keys": data.get("collections", []),
             "attachment_keys": [key] if item_type == "attachment" else [],
         }
     # 第二遍：将子PDF挂到父书目下面。
@@ -148,10 +150,14 @@ def search_library_metadata(query: str, top_k: int = 5) -> dict[str,object]:
         raise ValueError("检索词不能为空")
     if top_k < 1:
         raise ValueError("top_k必须大于等于1")
+    doi_query = query_for_search.casefold().removeprefix("https://doi.org/")
+    is_doi_query = fullmatch(r"10\.\d+/\S+", doi_query) is not None
     records = zot.everything(zot.items(limit=100))
     papers = prepare_library_records(records)
     nodes: list[BaseNode] = []
     for paper in papers:
+        if is_doi_query and paper["doi"].strip().casefold() != doi_query:
+            continue
         # 每个书目或独立PDF建立一条检索记录。
         text = "\n".join([
             paper["title"] or paper["filename"],
@@ -175,15 +181,19 @@ def search_library_metadata(query: str, top_k: int = 5) -> dict[str,object]:
             metadata = metadata,
             excluded_embed_metadata_keys = list(metadata),
         ))
-    if not nodes:
-        raise ValueError("文库中没有可检索的标题、摘要或标签")
-    retriever = BM25Retriever.from_defaults(
-        nodes = nodes,
-        similarity_top_k = min(top_k, len(nodes)),
-        language = "en",
-    )
+    if is_doi_query:
+        results = [NodeWithScore(node=node, score=1.0) for node in nodes[:top_k]]
+    else:
+        if not nodes:
+            raise ValueError("文库中没有可检索的标题、摘要或标签")
+        retriever = BM25Retriever.from_defaults(
+            nodes = nodes,
+            similarity_top_k = min(top_k, len(nodes)),
+            language = "en",
+        )
+        results = retriever.retrieve(query_for_search)
     matches = []
-    for result in retriever.retrieve(query_for_search):
+    for result in results:
         if result.score is None:
             raise ValueError("BM25未返回分数")
         score = float(result.score)

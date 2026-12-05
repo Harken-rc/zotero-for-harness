@@ -91,6 +91,8 @@ def render_pdf_page(
 ) -> list[TextContent | ImageContent]:
     """Render a PDF page or crop as PNG; returns source metadata and image.
 
+    Use this tool for figures, tables, formulas, or unreadable PDF text.
+    When retrieve_pdf already provides a readable quote and its page number, use that text directly.
     pdf_page is 1-based PDF order, not a printed page label.
     Omit bbox for a full page; dpi affects crops only.
     For crops, use known (x0,y0,x1,y1) PDF-point coordinates and matching

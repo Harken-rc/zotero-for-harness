@@ -10,10 +10,8 @@
       serverName: zotero
       # 使用标准输入输出通信，与 Python 代码中的 stdio 对应。
       transport: stdio
-      # DSH 启动服务时使用的 Python 解释器。
-        # 这里使用当前电脑的共享虚拟环境。
-      command: '/Users/ruochen/Documents/GitHub/.venv/bin/python'
-      # 传给 Python 解释器的参数，这里是要运行的脚本路径。
-      # 这两个绝对路径用于当前本机联调。
+      # 启动前将 ZOTERO_RAG_ROOT 设为本仓库目录。
+      command: !!js "process.env.ZOTERO_RAG_PYTHON || 'python'"
+      cwd: !!js "process.env.ZOTERO_RAG_ROOT || process.cwd()"
       args:
-        - '/Users/ruochen/Documents/GitHub/空间物理agent/scratch-service/mcp_server.py'
+        - scratch-service/mcp_server.py
