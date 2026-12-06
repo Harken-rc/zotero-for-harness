@@ -1,12 +1,17 @@
+# 组合包 dsh-zotero-rag 的配置补丁：安装组合包后，Harness 会把下面两项插入配置。
 - insert:
+  # TypeScript 工作流插件（预算、证据登记、引用校验、系统提示）。
   - id: zotero-rag-workflow
     name: ./workflow.ts
+  # Python MCP 服务，在 Harness 里的工具名前缀为 mcp__zotero__。
   - id: zotero-rag-mcp
     name: '@deepseek-ai/dsh-mcp-client'
     config:
       serverName: zotero
       transport: stdio
+      # 运行 Python 服务的解释器：优先用环境变量 ZOTERO_RAG_PYTHON，没有设置时用 python。
       command: !!js "process.env.ZOTERO_RAG_PYTHON || 'python'"
+      # 工作目录设为本仓库根目录：先找到 dsh-zotero-rag/package.json，再取它所在目录的上一级。
       cwd: !!js >-
         process.getBuiltinModule('node:path').resolve(
           process.getBuiltinModule('node:path').dirname(
@@ -16,5 +21,6 @@
           ),
           '..'
         )
+      # 启动的脚本，路径相对于上面的工作目录。
       args:
         - scratch-service/mcp_server.py

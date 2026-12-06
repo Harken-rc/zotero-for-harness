@@ -1,8 +1,11 @@
 from math import isfinite
 from re import fullmatch
 from typing import Any
+# pyzotero：读取 Zotero 文库的 Python 库。
 from pyzotero import Zotero
+# TextNode 是一条可检索记录，NodeWithScore 是带得分的检索结果，BaseNode 是它们共同的基类。
 from llama_index.core.schema import BaseNode, TextNode, NodeWithScore
+# BM25Retriever：关键词检索器，这里用于题录检索。
 from llama_index.retrievers.bm25 import BM25Retriever
 
 
@@ -37,10 +40,14 @@ def read_abstract(item_key: str) -> dict[str,object]:
 
 
 
+# 把 Zotero 返回的原始条目整理成论文列表，每篇论文附带它的 PDF 附件 Key。
+# 书目条目（期刊论文等）和没有父条目的独立 PDF 各算一篇；笔记、批注和非 PDF 附件跳过。
+# 返回的字段供关键词索引、术语库和题录检索共用。
 def prepare_library_records(
         records: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """将原始条目整理为书目或独立PDF记录，并关联子PDF。"""
+    # 以论文 Key 为键，方便第二遍把子附件挂到对应论文下。
     papers: dict[str,dict[str, Any]] = {}
     # 第一遍：建立书目和独立PDF记录。
     for record in records:
@@ -48,10 +55,12 @@ def prepare_library_records(
         item_type = data["itemType"]
         if item_type in ("note", "annotation"):
             continue
+        # 附件只保留没有父条目的独立 PDF；挂在论文下面的 PDF 在第二遍处理。
         if item_type == "attachment":
             if data.get("contentType") != "application/pdf" or data.get("parentItem"):
                 continue
         key = record["key"]
+        # record_kind 区分书目条目和独立 PDF；独立 PDF 的附件就是它自己。
         papers[key] = {
             "library": "0",
             "item_key": key,
@@ -61,6 +70,7 @@ def prepare_library_records(
             "filename": data.get("filename") or "",
             "doi": data.get("DOI", ""),
             "abstract": data.get("abstractNote", ""),
+            # Zotero 的标签是字典列表，这里只取标签文字。
             "tags": [tag["tag"] for tag in data.get("tags", [])],
             "collection_keys": data.get("collections", []),
             "attachment_keys": [key] if item_type == "attachment" else [],
@@ -73,6 +83,7 @@ def prepare_library_records(
         parent_key = data.get("parentItem")
         if not parent_key:
             continue
+        # 找不到父条目说明读到的文库数据不完整，直接报错，避免 PDF 被悄悄漏掉。
         if parent_key not in papers:
             raise ValueError(f"PDF的附件的父书目未读取到：{parent_key}")
         papers[parent_key]["attachment_keys"].append(record["key"])
@@ -138,6 +149,9 @@ def list_pdf__attachments(item_key: str) ->dict[str,object]:
     }
 
 
+# 注册给 Harness 的题录检索工具：在全库的标题、摘要和标签里查找论文。
+# 查询是完整 DOI 时按 DOI 精确匹配；否则临时建 BM25 索引排序。
+# 每次调用都会读取全库题录，主题类问题应先用 search_zotero_pdf_index。
 def search_library_metadata(query: str, top_k: int = 5) -> dict[str,object]:
     """Search Zotero titles, abstracts, and tags for bibliographic lookup.
 
@@ -150,12 +164,16 @@ def search_library_metadata(query: str, top_k: int = 5) -> dict[str,object]:
         raise ValueError("检索词不能为空")
     if top_k < 1:
         raise ValueError("top_k必须大于等于1")
+    # 去掉 https://doi.org/ 前缀并统一小写，再判断是不是 DOI（10.数字/后缀 的格式）。
     doi_query = query_for_search.casefold().removeprefix("https://doi.org/")
     is_doi_query = fullmatch(r"10\.\d+/\S+", doi_query) is not None
+    # 读取全库条目并整理成论文列表。
     records = zot.everything(zot.items(limit=100))
     papers = prepare_library_records(records)
     nodes: list[BaseNode] = []
+    # 每篇论文生成一条检索记录。
     for paper in papers:
+        # DOI 查询只保留 DOI 完全一致的论文。
         if is_doi_query and paper["doi"].strip().casefold() != doi_query:
             continue
         # 每个书目或独立PDF建立一条检索记录。
@@ -164,8 +182,10 @@ def search_library_metadata(query: str, top_k: int = 5) -> dict[str,object]:
             paper["abstract"],
             " ".join(paper["tags"]),
         ]).strip()
+        # 标题、摘要、标签全为空的论文无法检索，跳过。
         if not text:
             continue
+        # 命中后返回给模型的论文信息，其中的 PDF 附件 Key 供后续 retrieve_pdf 使用。
         metadata = {
             "library": paper["library"],
             "item_key": paper["item_key"],
@@ -181,8 +201,10 @@ def search_library_metadata(query: str, top_k: int = 5) -> dict[str,object]:
             metadata = metadata,
             excluded_embed_metadata_keys = list(metadata),
         ))
+    # DOI 查询不需要排序，命中的每篇都给 1 分。
     if is_doi_query:
         results = [NodeWithScore(node=node, score=1.0) for node in nodes[:top_k]]
+    # 普通查询：用这次整理出的记录临时建 BM25 索引并检索。
     else:
         if not nodes:
             raise ValueError("文库中没有可检索的标题、摘要或标签")
@@ -192,6 +214,7 @@ def search_library_metadata(query: str, top_k: int = 5) -> dict[str,object]:
             language = "en",
         )
         results = retriever.retrieve(query_for_search)
+    # 只保留得分大于 0 的结果，即至少有一个关键词命中。
     matches = []
     for result in results:
         if result.score is None:

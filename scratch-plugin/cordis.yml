@@ -1,3 +1,5 @@
+# 开发时用的配置补丁：在 Harness 配置里插入本地的 TypeScript 工作流插件。
+# id 只用于在配置里标识这一项。
 - insert:
     - id: hello
       name: './src/my-plugin.ts'
