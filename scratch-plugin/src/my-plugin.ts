@@ -96,7 +96,7 @@ export function apply(ctx: Context) {
         if (budget[field] >= limit) {
             return {
                 kind: 'deny',
-                reason: 'RAG' + field + 'limit reached for this turn.' + 'Use already accepted evidence or insufficient evidence.' + 'Do not retry or bypass this limit through other tools.'
+                reason: 'RAG' + field + ' limit reached for this turn. ' + 'Use already accepted evidence or insufficient evidence. ' + 'Do not retry or bypass this limit through other tools.'
             }
         }
         // 等待下一层前占用次数；调用失败也计数。

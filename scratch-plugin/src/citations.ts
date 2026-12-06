@@ -1,5 +1,78 @@
 // 本文件校验回答末尾的引用 JSON：证据编号、页序、句子范围和引文是否与已登记的证据一致。
 // 只检查引文是否出自登记的原文，不判断原文能否支持回答的结论。
+// 只展开拉丁排版连字，保留大小写、数学符号和其他标点。
+function expandCitationLigatures(text: string): string {
+    // Record<string, string> 表示键和值都是字符串的对象，这里当作对照表使用。
+    const ligatures: Record<string, string> = {
+        'ﬀ': 'ff', 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬃ': 'ffi',
+        'ﬄ': 'ffl', 'ﬅ': 'st', 'ﬆ': 'st',
+    }
+    // replace 的第二个参数是函数时，每命中一个连字就调用一次，用返回值替换它。
+    // ?? 表示左边是 undefined 时改用右边的值，这里查不到就保留原字符。
+    return text.replace(/[ﬀﬁﬂﬃﬄﬅﬆ]/g, character => ligatures[character] ?? character)
+}
+
+// Match a quote against consecutive source characters with PDF spelling variants.
+function containCitationText(text: string, quote: string): boolean {
+    // 先保留旧版规则：只压缩空白，不改连字或连字符。
+    // 旧版已经接受的任何连续引文，都会从这里直接通过。
+    const originalText = text.replace(/\s+/g, ' ').trim()
+    const originalQuote = quote.replace(/\s+/g, ' ').trim()
+    if (originalQuote && originalText.includes(originalQuote)) return true
+    // 仅把原文里真实存在的英文连字符断行标为可变边界。
+    // 每段文字仍按原顺序逐字读取，段与段之间才允许选择连接方式。
+    const lineBreak = /(?<=[A-Za-z])[-\u00ad][ \t]*\r?\n[ \t]*(?=[a-z])/g
+    // split 按真实断行把原文切成几段，断行处的连字符和换行本身不保留。
+    const parts = expandCitationLigatures(text).split(lineBreak)
+
+    // 引文中的排版断词先合并，连续空白按已有规则压成一个空格。
+    // 转成字符数组，让数学字母等 Unicode 字符也按完整字符比较。
+    const characters = [...expandCitationLigatures(quote)
+        .replace(lineBreak, '')
+        .replace(/\s+/g, ' ')
+        .trim()]
+    if (characters.length === 0) return false
+
+    // positions 记录已经连续匹配了多少个引文字符。
+    // 0 表示允许从原文当前位置开始新的子串匹配。
+    // Set 是不重复的集合，同一个进度只记一次。
+    let positions = new Set([0])
+    // entries() 同时给出序号和内容，[partIndex, part] 把两者分别取出。
+    for (const [partIndex, part] of parts.entries()) {
+        for (const character of part.replace(/\s+/g, ' ')) {
+            const next = new Set([0])
+            for (const position of positions) {
+                if (characters[position] === character) {
+                    if (position + 1 === characters.length) return true
+                    next.add(position + 1)
+                }
+            }
+            positions = next
+        }
+
+        if (partIndex < parts.length - 1) {
+            // 不消耗引文字符，表示把断行处直接连接。
+            const next = new Set(positions)
+            for (const position of positions) {
+                // 也接受连字符、空格、连字符加空格这几种抄写方式。
+                // 软连字符同样保留原样抄写的路径，也允许模型改成普通连字符。
+                // 这些替代只发生在原文真实的连字符断行处，不改普通词间空格。
+                for (const separator of ['-', ' ', '- ', '\u00ad', '\u00ad ']) {
+                    // slice 取出引文接下来的几个字符，join('') 拼回字符串，再和这种写法比较。
+                    const end = position + separator.length
+                    if (characters.slice(position, end).join('') === separator) {
+                        if (end === characters.length) return true
+                        next.add(end)
+                    }
+                }
+            }
+            positions = next
+        }
+    }
+    return false
+}
+
+
 // checkCitation：校验一条引用，通过返回 undefined，不通过返回错误说明。
 export function checkCitation(
     citation: unknown,
@@ -29,12 +102,10 @@ export function checkCitation(
         for (const field of ['pdf_page', 'start_sentence', 'end_sentence'] as const) {
             if (
                 typeof item[field] !== 'number' || !Number.isInteger(item[field]) || item[field] < 1 || item[field] !== evidence[field]
-            ) return 'Citation' + field + 'does not match the retained window.'
+            ) return 'Citation ' + field + ' does not match the retained window.'
         }
-        // 把连续空白（包括换行）压成一个空格后比较，引文必须是证据原文中连续的一段。
-        const text = evidence.text.replace(/\s+/g, ' ').trim()
-        const quote = item.quote.replace(/\s+/g, ' ').trim()
-        return text.includes(quote)
+        // 在同一条原文中连续匹配，允许连字和真实连字符断行的排版差异。
+        return containCitationText(evidence.text, item.quote)
             ? undefined
             : 'Quote is not a contiguous part of the retained evidence.'
     }

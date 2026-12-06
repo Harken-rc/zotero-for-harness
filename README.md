@@ -5,12 +5,12 @@
 ## 已实现
 
 - Zotero 标题、摘要、标签检索及 DOI 精确匹配。
-- SQLite FTS5 全库 PDF 关键词索引；优先读取有效的 Zotero 文本缓存，支持增量刷新、条目/集合/标签筛选和正文预览。
-- 单篇 PDF 句子级 BM25 检索，返回附件、PDF 指纹、页序、句子和字符位置。
-- 相邻证据扩展、引用字段校验、按需渲染 PNG 页面或裁图、缓存页面转写。
-- 提取摘要明确写出的英文全称与缩写候选，保留原文证据和字符下标。
+- SQLite FTS5 全库 PDF 关键词索引；优先读取有效的 Zotero 文本缓存，支持增量刷新、条目/集合/标签筛选、正文预览，以及把已确认的全称作为完整短语检索。
+- 单篇 PDF 句子级 BM25 检索，返回附件、PDF 指纹、页序、句子和字符位置；检索兼容 PDF 连字和行尾断词，返回的仍是原文，中断留下的半成品索引会自动重建。
+- 相邻证据扩展、引用字段校验（兼容 PDF 连字和行尾断词）、按需渲染 PNG 页面或裁图、缓存页面转写。
+- 从摘要提取明确写出的英文全称与缩写，保存为本地缩写库，可按缩写查全称，保留原文证据和字符下标。
 
-关键词候选和摘要缩写候选都需要进一步核实。引用校验检查来源与原文是否对应，不能代替对科学结论的判断。向量/混合检索、自动术语库、扫描件 OCR 和长期会话持久化尚未实现。
+关键词候选和摘要缩写候选都需要进一步核实。引用校验检查来源与原文是否对应，不能代替对科学结论的判断。向量/混合检索、中英术语映射、扫描件 OCR 和长期会话持久化尚未实现，缩写库也尚未自动接入问答流程。
 
 ## 环境与安装
 
@@ -61,6 +61,8 @@ pnpm --dir deepseek-harness dsh web \
 2. 用 `search_zotero_pdf_index` 选择 PDF 候选；`item_keys`、`collection_key`、`tag` 同时提供时取交集，空条目列表不匹配任何论文。集合筛选只匹配直接成员，标签匹配完整标签。
 3. 对候选调用 `retrieve_pdf` 获取可引用原句。只有需要更多上下文时才扩展证据；图表、公式或不可读文本可用 `render_pdf_page` 查看。
 
+问题里有缩写时，可先调用 `build_zotero_abstract_glossary` 建立摘要缩写库（文库变化后重新调用），再用 `lookup_zotero_abstract_abbreviations` 查全称；确认后的全称可通过 `phrases` 传给 `search_zotero_pdf_index`。
+
 ## 数据与隐私
 
 本项目不分发论文 PDF、Zotero 数据库、检索索引或模型凭据。服务通过本机 Zotero API 读取题录和附件，生成的语料、索引及页面转写保存在 `.runtime/zotero-rag/`。这些目录以及 `papers/`、`rag_corpus/`、`env.sh`、`.env` 和依赖目录均被 Git 忽略。
@@ -75,6 +77,7 @@ Python 服务不调用语言模型；连接 Harness 后，工具返回的题录�
 python -m pip install -r requirements-dev.txt
 python -m pytest -q -p no:cacheprovider tests/test_zotero_service.py
 node deepseek-harness/node_modules/typescript/bin/tsc -p scratch-plugin/tsconfig.json
+node --test tests/test_citations.mts
 ```
 
 TypeScript 检查需要已构建的 Harness 源码目录。离线测试不能证明真实文库召回质量或模型回答正确性。提交问题或 PR 时，请提供版本、脱敏后的最小复现和相关测试结果；勿附带真实凭据、完整文库或无权分享的论文全文。
