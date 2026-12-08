@@ -310,3 +310,338 @@ def test_sentence_normalization_rebuilds_old_index_and_preserves_raw_text(
     assert evidence.retrieve_pdf(
         "PAPER001", "ATTACH01", query, "Which conditions apply?",
     )["index_status"] == "reused"
+
+
+# 防止中文夹带缩写时漏识别，以及短缩写被相似拼写或长词误命中。
+# expected 只列字段与原始匹配文字；下面还会核对字符位置能切回原问题。
+@pytest.mark.parametrize(("question", "short_form", "long_form", "expected"), [
+    ("用MMS研究", "MMS", "magnetospheric multiscale", [("short_form", "MMS")]),
+    ("用mms研究", "MMS", "magnetospheric multiscale", [("short_form", "mms")]),
+    ("F-O-T-E", "FOTE", "first-order Taylor expansion", [("short_form", "F-O-T-E")]),
+    ("F O T E", "FOTE", "first-order Taylor expansion", [("short_form", "F O T E")]),
+    ("比较2D结果", "2-D", "two-dimensional", [("short_form", "2D")]),
+    ("比较2-D结果", "2-D", "two-dimensional", [("short_form", "2-D")]),
+    ("Kelvin‐Helmholtz不稳定性", "KH", "kelvin-helmholtz", [
+        ("long_form", "Kelvin‐Helmholtz"),
+    ]),
+    ("kelvin helmholtz", "KH", "kelvin- helmholtz", [
+        ("long_form", "kelvin helmholtz"),
+    ]),
+    ("MAGNETOSPHERIC MULTISCALE", "MMS", "magnetospheric multiscale", [
+        ("long_form", "MAGNETOSPHERIC MULTISCALE"),
+    ]),
+    ("first order Taylor expansion", "FOTE", "first-order Taylor expansion", [
+        ("long_form", "first order Taylor expansion"),
+    ]),
+    ("first-order Taylor expansion (FOTE)", "FOTE", "first-order Taylor expansion", [
+        ("short_form", "FOTE"), ("long_form", "first-order Taylor expansion"),
+    ]),
+    ("MMS与mms", "MMS", "magnetospheric multiscale", [
+        ("short_form", "MMS"), ("short_form", "mms"),
+    ]),
+    ("FOTE", "FTE", "flux transfer event", []),
+    ("SOTE", "FOTE", "first-order Taylor expansion", []),
+    ("FOT", "FOTE", "first-order Taylor expansion", []),
+    ("KHI", "KH", "kelvin-helmholtz", []),
+    ("DNS", "NS", "null structure", []),
+    ("MMS_DATA", "MMS", "magnetospheric multiscale", []),
+    ("magnetosphericmultiscale", "MMS", "magnetospheric multiscale", []),
+    ("magnetosperic multiscale", "MMS", "magnetospheric multiscale", []),
+    ("spacecraft", "SC", "space-craft", []),
+    ("space-craft", "SC", "spacecraft", []),
+    ("仅有中文问题", "MMS", "magnetospheric multiscale", []),
+    ("", "MMS", "magnetospheric multiscale", []),
+    ("some text", "", "", []),
+])
+def test_find_abstract_term_mentions(question, short_form, long_form, expected):
+    """Match known spellings without guessing corrections or changing offsets."""
+    result = glossary.find_abstract_term_mentions(question, short_form, long_form)
+    assert [(item["matched_field"], item["matched_text"]) for item in result] == expected
+    for item in result:
+        assert question[item["start_char"]:item["end_char"]] == item["matched_text"]
+
+
+# 保留上一版的大小写标记检查。
+@pytest.mark.parametrize(("question", "short_form", "long_form", "expected"), [
+    ("MMS", "MMS", "magnetospheric multiscale", True),
+    ("mms", "MMS", "magnetospheric multiscale", False),
+    ("M M S", "MMS", "magnetospheric multiscale", True),
+    ("m-m-s", "MMS", "magnetospheric multiscale", False),
+    ("Kelvin‐Helmholtz", "KH", "Kelvin-Helmholtz", True),
+    ("kelvin helmholtz", "KH", "Kelvin-Helmholtz", False),
+])
+def test_abstract_term_case_exact(question, short_form, long_form, expected):
+    """Report letter case without rejecting separator or case variants."""
+    mentions = glossary.find_abstract_term_mentions(question, short_form, long_form)
+    assert len(mentions) == 1
+    assert mentions[0]["case_exact"] is expected
+
+
+# 归一键只折叠允许的大小写和分隔符，不把不同缩写或全称的词边界抹掉。
+@pytest.mark.parametrize(("short_form", "long_form", "expected"), [
+    ("KH", "Kelvin- Helmholtz", ("kh", "kelvin helmholtz")),
+    ("KH", "Kelvin‐Helmholtz", ("kh", "kelvin helmholtz")),
+    ("KH", " Kelvin\tHelmholtz ", ("kh", "kelvin helmholtz")),
+    ("m-m-s", "MULTISCALE MISSION", ("mms", "multiscale mission")),
+    ("SC", "spacecraft", ("sc", "spacecraft")),
+    ("SC", "space-craft", ("sc", "space craft")),
+    ("FTE", "flux transfer event", ("fte", "flux transfer event")),
+    ("FOTE", "first-order Taylor expansion", ("fote", "first order taylor expansion")),
+])
+def test_abstract_term_group_key(short_form, long_form, expected):
+    """Fold formatting without merging word boundaries or different acronyms."""
+    assert glossary.abstract_term_group_key(short_form, long_form) == expected
+
+
+@pytest.fixture
+def abstract_terms_memory(monkeypatch):
+    """Supply SQLite snapshots without creating files or using Zotero."""
+    # 每次查询取得独立内存快照，并禁止写入；不创建真实数据库文件。
+    connect = sqlite3.connect
+    database = connect(":memory:")
+    database.execute("""
+        CREATE TABLE abstract_terms (
+            short_form TEXT, long_form TEXT, library TEXT, item_key TEXT,
+            title TEXT, doi TEXT, abstract_sha256 TEXT, evidence TEXT,
+            start_char INTEGER, end_char INTEGER
+        )
+    """)
+    calls = []
+    path = Path("/abstract-glossary-test.sqlite")
+
+    def open_snapshot(database_uri, **kwargs):
+        assert database_uri == path.as_uri() + "?mode=ro"
+        assert kwargs == {"uri": True}
+        calls.append(database_uri)
+        snapshot = connect(":memory:")
+        database.backup(snapshot)
+        snapshot.execute("PRAGMA query_only=ON")
+        return snapshot
+
+    monkeypatch.setattr(glossary, "ABSTRACT_GLOSSARY_DB", SimpleNamespace(
+        is_file=lambda: True, resolve=lambda: path,
+    ))
+    monkeypatch.setattr(glossary.sqlite3, "connect", open_snapshot)
+    try:
+        yield database, calls
+    finally:
+        database.close()
+
+
+def insert_abstract_term(database, short_form, long_form, item_key):
+    """Insert a synthetic source with internally consistent text and offsets."""
+    # 证据、哈希和位置都依据各自原始写法生成，不能拿分组代表写法替代。
+    text = long_form + " (" + short_form + ")"
+    database.execute("INSERT INTO abstract_terms VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+        short_form, long_form, "0", item_key, "Paper " + item_key, "10.test/" + item_key,
+        sha256(text.encode()).hexdigest(), text, 0, len(text),
+    ))
+
+
+def test_match_zotero_abstract_terms_preserves_meanings_and_sources(abstract_terms_memory):
+    """Keep distinct meanings, cap only sources, and retain provenance."""
+    database, calls = abstract_terms_memory
+    for key, long_form in [
+        ("P3", "magnetospheric multiscale"),
+        ("P1", "magnetospheric multiscale"),
+        ("P4", "multiscale mission"),
+        ("P2", "magnetospheric multiscale"),
+    ]:
+        insert_abstract_term(database, "MMS", long_form, key)
+    database.commit()
+    question = "用mms研究"
+    result = glossary.match_zotero_abstract_terms(question, sources_per_term=2)
+    assert len(calls) == 1
+    assert result["status"] == "matched"
+    assert result["question"] == question
+    assert result["source_field"] == "abstract"
+    assert result["match_count"] == 2
+    first, second = result["matches"]
+    assert first["long_form"] == "magnetospheric multiscale"
+    assert first["source_count"] == 3
+    assert first["sources_truncated"] is True
+    assert [source["item_key"] for source in first["sources"]] == ["P1", "P2"]
+    assert second["long_form"] == "multiscale mission"
+    assert second["source_count"] == 1
+    assert second["sources_truncated"] is False
+    for candidate in result["matches"]:
+        mention = candidate["mentions"][0]
+        assert mention["case_exact"] is False
+        assert question[mention["start_char"]:mention["end_char"]] == "mms"
+        for source in candidate["sources"]:
+            text = source["long_form"] + " (" + source["short_form"] + ")"
+            assert text[source["start_char"]:source["end_char"]] == source["evidence"]
+            assert source["abstract_sha256"] == sha256(text.encode()).hexdigest()
+            assert source["library"] == "0"
+            assert source["title"] == "Paper " + source["item_key"]
+            assert source["doi"] == "10.test/" + source["item_key"]
+
+
+def test_match_zotero_abstract_terms_groups_formatting(abstract_terms_memory):
+    """Merge formatting groups while retaining variants and deduplicating mentions."""
+    database, _ = abstract_terms_memory
+    pairs = [
+        ("KH", "Kelvin- Helmholtz"),
+        ("KH", "Kelvin-Helmholtz"),
+        ("KH", "Kelvin‐Helmholtz"),
+        ("MMS", "Magnetospheric Multiscale"),
+        ("MMS", "Multiscale mission"),
+        ("MMS", "multiscale mission"),
+    ]
+    for index, (short_form, long_form) in enumerate(pairs):
+        insert_abstract_term(database, short_form, long_form, "P" + str(index))
+    database.commit()
+    result = glossary.match_zotero_abstract_terms("用MMS研究KH不稳定性")
+    assert result["match_count"] == 3
+    kh, mms, mission = result["matches"]
+    assert kh["source_count"] == 3
+    assert kh["sources_truncated"] is True
+    assert {item["long_form"] for item in kh["variants"]} == {
+        "Kelvin- Helmholtz", "Kelvin-Helmholtz", "Kelvin‐Helmholtz",
+    }
+    assert mms["long_form"] == "Magnetospheric Multiscale"
+    assert mission["source_count"] == 2
+    assert {item["long_form"] for item in mission["variants"]} == {
+        "Multiscale mission", "multiscale mission",
+    }
+    for candidate in result["matches"]:
+        assert len(candidate["mentions"]) == 1
+        for source in candidate["sources"]:
+            # 每条出处必须对应自己的原样全称，不能被顶层代表写法覆盖。
+            text = source["long_form"] + " (" + source["short_form"] + ")"
+            assert source["evidence"] == text
+            assert source["end_char"] == len(text)
+            assert source["abstract_sha256"] == sha256(text.encode()).hexdigest()
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("Multiscale mission", True),
+    ("multiscale mission", True),
+    ("MULTISCALE MISSION", False),
+])
+def test_match_zotero_abstract_terms_variant_case(abstract_terms_memory, question, expected):
+    """Use any matching original variant for the deduplicated case flag."""
+    database, _ = abstract_terms_memory
+    insert_abstract_term(database, "MMS", "Multiscale mission", "P1")
+    insert_abstract_term(database, "MMS", "multiscale mission", "P2")
+    database.commit()
+    result = glossary.match_zotero_abstract_terms(question)
+    assert result["match_count"] == 1
+    mentions = result["matches"][0]["mentions"]
+    assert len(mentions) == 1
+    assert mentions[0]["matched_field"] == "long_form"
+    assert mentions[0]["case_exact"] is expected
+
+
+def test_match_zotero_abstract_terms_keeps_word_boundaries(abstract_terms_memory):
+    """Do not merge a single full-form word with two separated parts."""
+    database, _ = abstract_terms_memory
+    insert_abstract_term(database, "SC", "spacecraft", "P1")
+    insert_abstract_term(database, "SC", "space-craft", "P2")
+    database.commit()
+    result = glossary.match_zotero_abstract_terms("SC")
+    assert result["match_count"] == 2
+    assert {item["long_form"] for item in result["matches"]} == {"spacecraft", "space-craft"}
+
+
+@pytest.mark.parametrize(("question", "short_form"), [
+    ("the chain of events in the tail", "CHAIN"),
+    ("tide effect on ionosphere", "TIDE"),
+    ("时间分辨率为 10 ns", "NS"),
+    ("an ace in the hole", "ACE"),
+    ("swan song", "SWAN"),
+    ("sc potential", "SC"),
+    ("pic simulation", "PIC"),
+])
+def test_match_zotero_abstract_terms_lowercase_candidates(
+    abstract_terms_memory, question, short_form,
+):
+    """Keep lowercase candidates flagged without claiming their meanings."""
+    database, _ = abstract_terms_memory
+    insert_abstract_term(database, short_form, "Example long form", "P1")
+    database.commit()
+    result = glossary.match_zotero_abstract_terms(question)
+    assert result["status"] == "matched"
+    mention = result["matches"][0]["mentions"][0]
+    assert mention["matched_field"] == "short_form"
+    assert mention["case_exact"] is False
+
+
+@pytest.mark.parametrize(("has_table", "has_terms"), [
+    (True, False), (True, True), (False, False),
+])
+def test_match_zotero_abstract_terms_empty_or_missing_table(
+    abstract_terms_memory, has_table, has_terms,
+):
+    """Distinguish an available glossary without matches from an absent table."""
+    database, _ = abstract_terms_memory
+    if has_terms:
+        insert_abstract_term(database, "MMS", "magnetospheric multiscale", "P1")
+        database.commit()
+    if not has_table:
+        database.execute("DROP TABLE abstract_terms")
+        database.commit()
+    result = glossary.match_zotero_abstract_terms("unmatched query")
+    assert result["status"] == ("no_match" if has_table else "missing")
+    assert result["reason"] == ("" if has_table else "table_missing")
+    assert result["match_count"] == 0
+    assert result["matches"] == []
+
+
+def test_match_zotero_abstract_terms_missing_file(abstract_terms_memory, monkeypatch):
+    """Return missing without opening or creating a database."""
+    _, calls = abstract_terms_memory
+    monkeypatch.setattr(glossary, "ABSTRACT_GLOSSARY_DB", SimpleNamespace(is_file=lambda: False))
+    result = glossary.match_zotero_abstract_terms("MMS")
+    assert result["status"] == "missing"
+    assert result["reason"] == "database_missing"
+    assert result["matches"] == []
+    assert calls == []
+
+
+def test_match_zotero_abstract_terms_schema_error(abstract_terms_memory):
+    """Do not hide incompatible database schemas as an empty match."""
+    database, _ = abstract_terms_memory
+    database.execute("ALTER TABLE abstract_terms RENAME COLUMN evidence TO wrong_field")
+    database.commit()
+    with pytest.raises(sqlite3.OperationalError):
+        glossary.match_zotero_abstract_terms("MMS")
+
+
+def test_match_zotero_abstract_terms_invalid_source_limit(abstract_terms_memory):
+    """Reject a source limit that cannot return any provenance."""
+    _, calls = abstract_terms_memory
+    with pytest.raises(ValueError):
+        glossary.match_zotero_abstract_terms("MMS", sources_per_term=0)
+    assert calls == []
+
+
+def test_match_zotero_abstract_terms_reverse_lookup(abstract_terms_memory):
+    """Return the abbreviation and provenance for a full-form mention."""
+    database, _ = abstract_terms_memory
+    insert_abstract_term(database, "MMS", "magnetospheric multiscale", "P1")
+    database.commit()
+    result = glossary.match_zotero_abstract_terms("解释Magnetospheric Multiscale任务")
+    assert result["status"] == "matched"
+    candidate = result["matches"][0]
+    assert candidate["short_form"] == "MMS"
+    assert candidate["sources"][0]["item_key"] == "P1"
+    assert candidate["mentions"][0]["matched_field"] == "long_form"
+    assert candidate["mentions"][0]["matched_text"] == "Magnetospheric Multiscale"
+
+
+# 防的是查表名写错：术语表明明存在，按缩写查询却一直提示先建库。
+def test_lookup_zotero_abstract_abbreviations_reads_saved_terms(abstract_terms_memory):
+    """Read saved sources, and raise only when the glossary table is absent."""
+    database, _ = abstract_terms_memory
+    insert_abstract_term(database, "FOTE", "first-order Taylor expansion", "P1")
+    database.commit()
+    result = glossary.lookup_zotero_abstract_abbreviations(" fote ")
+    assert result["short_form"] == "FOTE"
+    assert result["match_count"] == 1
+    assert result["matches"][0]["item_key"] == "P1"
+    assert result["matches"][0]["long_form"] == "first-order Taylor expansion"
+    database.execute("DROP TABLE abstract_terms")
+    database.commit()
+    with pytest.raises(glossary.ToolError):
+        glossary.lookup_zotero_abstract_abbreviations("FOTE")

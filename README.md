@@ -8,9 +8,10 @@
 - SQLite FTS5 全库 PDF 关键词索引；优先读取有效的 Zotero 文本缓存，支持增量刷新、条目/集合/标签筛选、正文预览，以及把已确认的全称作为完整短语检索。
 - 单篇 PDF 句子级 BM25 检索，返回附件、PDF 指纹、页序、句子和字符位置；检索兼容 PDF 连字和行尾断词，返回的仍是原文，中断留下的半成品索引会自动重建。
 - 相邻证据扩展、引用字段校验（兼容 PDF 连字和行尾断词）、按需渲染 PNG 页面或裁图、缓存页面转写。
-- 从摘要提取明确写出的英文全称与缩写，保存为本地缩写库，可按缩写查全称，保留原文证据和字符下标。
+- 从摘要提取明确写出的英文全称与缩写，保存为本地缩写库，可按缩写查全称，也可按整句问题匹配缩写和全称，保留原文证据和字符下标。
+- 接入 Harness 后，每个有用户文字的回合在第一步自动查一次缩写库；查到术语时，把精简候选（缩写、全称、最多两条摘要例句）作为一条上下文消息交给模型。完整回执留在插件内部，注入的文字写入会话日志，可从日志原样重建。
 
-关键词候选和摘要缩写候选都需要进一步核实。引用校验检查来源与原文是否对应，不能代替对科学结论的判断。向量/混合检索、中英术语映射、扫描件 OCR 和长期会话持久化尚未实现，缩写库也尚未自动接入问答流程。
+关键词候选和摘要缩写候选都需要进一步核实；缩写候选由模型结合问题选用，程序尚未校验模型最终采用了哪条对应关系。引用校验检查来源与原文是否对应，不能代替对科学结论的判断。向量/混合检索、中英术语映射、扫描件 OCR 和长期会话持久化尚未实现。
 
 ## 环境与安装
 
@@ -61,7 +62,7 @@ pnpm --dir deepseek-harness dsh web \
 2. 用 `search_zotero_pdf_index` 选择 PDF 候选；`item_keys`、`collection_key`、`tag` 同时提供时取交集，空条目列表不匹配任何论文。集合筛选只匹配直接成员，标签匹配完整标签。
 3. 对候选调用 `retrieve_pdf` 获取可引用原句。只有需要更多上下文时才扩展证据；图表、公式或不可读文本可用 `render_pdf_page` 查看。
 
-问题里有缩写时，可先调用 `build_zotero_abstract_glossary` 建立摘要缩写库（文库变化后重新调用），再用 `lookup_zotero_abstract_abbreviations` 查全称；确认后的全称可通过 `phrases` 传给 `search_zotero_pdf_index`。
+首次使用时还应明确要求调用 `build_zotero_abstract_glossary` 建立摘要缩写库，文库变化后重新调用。接入 Harness 后，插件每回合按问题自动匹配缩写库，模型可把选定的全称通过 `phrases` 传给 `search_zotero_pdf_index`。只连接 MCP 时，可用 `match_zotero_abstract_terms` 按整句问题匹配，或用 `lookup_zotero_abstract_abbreviations` 按缩写查询。
 
 ## 数据与隐私
 
@@ -77,15 +78,16 @@ Python 服务不调用语言模型；连接 Harness 后，工具返回的题录�
 python -m pip install -r requirements-dev.txt
 python -m pytest -q -p no:cacheprovider tests/test_zotero_service.py
 node deepseek-harness/node_modules/typescript/bin/tsc -p scratch-plugin/tsconfig.json
-node --test tests/test_citations.mts
+node --test tests/test_citations.mts tests/test_glossary_context.mts tests/test_glossary_precheck.mts
+pnpm --dir deepseek-harness exec node --import tsx/esm --test --test-timeout=10000 ../tests/test_glossary_replay.mts
 ```
 
-TypeScript 检查需要已构建的 Harness 源码目录。离线测试不能证明真实文库召回质量或模型回答正确性。提交问题或 PR 时，请提供版本、脱敏后的最小复现和相关测试结果；勿附带真实凭据、完整文库或无权分享的论文全文。
+TypeScript 检查和后两条命令需要已安装依赖的 Harness 源码目录。最后一条在内存中运行真实的 Harness 循环，模型和工具都用脚本数据代替，核对注入的术语消息在模型请求、会话日志和日志重建三处一致；不连接 Zotero，也不调用模型。离线测试不能证明真实文库召回质量或模型回答正确性。提交问题或 PR 时，请提供版本、脱敏后的最小复现和相关测试结果；勿附带真实凭据、完整文库或无权分享的论文全文。
 
 ## 目录与许可
 
 - `scratch-service/`：Python MCP、PDF 处理、关键词索引和证据管理。
-- `scratch-plugin/`：Harness 工作流及引用校验。
+- `scratch-plugin/`：Harness 工作流、调用预算、引用校验及术语预查注入。
 - `dsh-zotero-rag/`：组合包元数据和工作流入口，依赖上述目录。
 - `RAG_DESIGN.md`：设计及历史验证记录。
 - `IMPLEMENTATION_PLAN.md`：开发路线和学习记录，包含未实现方案，不代表当前功能清单。

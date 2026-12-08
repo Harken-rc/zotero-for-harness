@@ -12,6 +12,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from sources import CORPUS_DIR
 # 把术语库放在项目的运行数据目录，和 PDF 关键词索引使用不同的数据库文件。
 ABSTRACT_GLOSSARY_DB = CORPUS_DIR.parent / "abstract_glossary.sqlite"
+# 问题匹配与候选分组共用分隔符规则，避免两处规则不一致。
+# r"..." 是原始字符串：反斜杠原样交给正则，\s 是空白，\u00ad 是软连字符，
+# \u2010、\u2011 是两种 Unicode 连字符，\u2013 是短破折号，方括号末尾的 - 是普通连字符。
+ABSTRACT_TERM_SEPARATOR = r"[\s\u00ad\u2010\u2011\u2013-]"
 
 class AbstractAbbreviation(TypedDict):
     # TypedDict 描述一条结果字典有哪些字段、每个字段是什么类型。
@@ -20,6 +24,20 @@ class AbstractAbbreviation(TypedDict):
     evidence: str # 从摘要逐字截取的「全称（缩写）」片段。
     start_char: int # 原文片段的起始下标，从 0 开始。
     end_char: int # 原文片段的结束下标，不包含这个位置的字符。
+
+
+# 问题里匹配到的一处术语写法：哪个字段、原文怎么写、在问题里的位置。
+class AbstractTermMention(TypedDict):
+    # 匹配的是库中的缩写字段还是全称字段。
+    matched_field: str
+    # 用户问题中的原始写法，不改大小写、空白或连字符。
+    matched_text: str
+    # 只比较字母大小写，忽略本来就允许的空白和连字符差异。
+    # False 只表示写法不同，不能当成错误或置信度。
+    case_exact: bool
+    # 原问题中的字符范围，包含 start_char，不包含 end_char。
+    start_char: int
+    end_char: int
 
 
 def extract_abstract_abbreviation(abstract: str) -> list[AbstractAbbreviation]:
@@ -191,6 +209,188 @@ def build_zotero_abstract_glossary() -> dict[str, int]:
     """Build the glossary from the current Zotero library."""
     # Harness 只触发构建。数据库位置由项目内部的默认路径决定。
     return build_abstract_glossary()
+
+# 接收一条记录的缩写和全称，返回 (缩写键, 全称键) 元组，用来判断两条记录是否只差排版。
+def abstract_term_group_key(short_form: str, long_form: str) -> tuple[str, str]:
+    """Group ASCII case and separator variants without joining full-form words."""
+    # 与问题匹配共用分隔符规则，避免查询能认作变体、分组却认作不同术语。
+    # re.sub(规则, 替换内容, 原文) 替换所有命中处；+ 表示连续几个分隔符算作一处。
+    # 缩写里的分隔符直接删掉，所以 M-M-S、M M S 和 MMS 得到同一个键。
+    short_key = re.sub(ABSTRACT_TERM_SEPARATOR + "+", "", short_form)
+    # 全称里的分隔符统一换成一个空格，strip() 去掉首尾空白。
+    long_key = re.sub(ABSTRACT_TERM_SEPARATOR + "+", " ", long_form).strip()
+    # find_abstract_term_mentions 只忽略 ASCII 大小写，这里保持相同范围。
+    # 不用 NFKC 或广泛的 Unicode 折叠改写科学符号。
+    # str.maketrans 生成逐字对照表：第一个字符串的每个字母换成第二个字符串同一位置的字母。
+    # 不用 lower()，因为 lower() 也会改希腊字母等非 ASCII 字符，与匹配规则不一致。
+    lowercase = str.maketrans(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz",
+    )
+    # 全称保留词间边界，所以 spacecraft 与 space-craft 的键仍然不同。
+    # translate 按对照表逐字替换，表里没有的字符保持原样。
+    return short_key.translate(lowercase), long_key.translate(lowercase)
+
+
+# 在用户问题里找某一条术语记录的出现位置，只认已知写法，不猜拼写纠正。
+def find_abstract_term_mentions(
+        question: str,
+        short_form: str,
+        long_form: str,
+) -> list[AbstractTermMention]:
+    """Find exact term mentions with case and separator variants."""
+    results: list[AbstractTermMention] = []
+    # 只把空白、软连字符和几种常见的印刷连字符视为分隔写法。
+    # 不删除其他标点，不做编辑距离匹配，也不改动用户问题。
+    separator = ABSTRACT_TERM_SEPARATOR
+    for field, term in (("short_form", short_form), ("long_form", long_form)):
+        # re.split 按一个或多个分隔符切开术语；列表推导式里的 if part 去掉切出来的空字符串。
+        parts = [part for part in re.split(separator + "+", term.strip()) if part]
+        if not parts:
+            continue
+        if field == "short_form":
+            # 缩写必须保留全部字母、数字及其顺序，只允许中间有分隔符。
+            # FOTE、fote、F-O-T-E 和 F O T E 可以成为同一缩写的候选；
+            # FTE、SOTE 和 FOTE 则绝不会因相似而互相匹配。
+            symbols = "".join(parts)
+            # re.escape 让字母、数字按字面匹配；"*" 表示两个字符之间可以有零个或多个分隔符。
+            body = (separator + "*").join(re.escape(symbol) for symbol in symbols)
+        else:
+            # 全称按词匹配：词间可用空格或连字符，但不能直接把词粘起来。
+            # kelvin-helmholtz、kelvin- helmholtz 和 kelvin‐helmholtz 都可匹配。
+            # spacecraft 与 space-craft 不在这里自动合并，由来源记录和模型判断。
+            body = (separator + "+").join(re.escape(part) for part in parts)
+        # 英文字母、数字和下划线划定边界，避免 NS 命中 DNS、KH 命中 KHI。
+        # 中文不属于这些边界字符，因此“用MMS研究”仍能识别出 MMS。
+        # ASCII 限定忽略大小写的范围，不顺带改写其他 Unicode 字母。
+        # (?<!...) 要求前面不是这些字符，(?!...) 要求后面不是这些字符，两者都不占用字符。
+        pattern = r"(?<![A-Za-z0-9_])" + body + r"(?![A-Za-z0-9_])"
+        # finditer 逐个返回所有匹配；| 把两个匹配选项组合起来同时生效。
+        for match in re.finditer(pattern, question, flags=re.IGNORECASE | re.ASCII):
+            # 保存问题中的原始写法和字符位置，供后续回执追溯。
+            # 这里只说明“哪段文字匹配了哪个字段”，不代表已确认专业含义。
+            results.append({
+                "matched_field": field,
+                "matched_text": match.group(),
+                # re.fullmatch 要求整段文字都符合规则；这里没有 IGNORECASE，大小写也一致才算命中。
+                # 命中时返回 Match 对象，否则返回 None；is not None 把结果变成 True 或 False。
+                "case_exact": re.fullmatch(body, match.group(), flags=re.ASCII) is not None,
+                "start_char": match.start(),
+                "end_char": match.end(),
+            })
+    return results
+
+
+# 接收用户问题和每组最多展示几条出处，返回带状态的字典：
+# matched 有候选，no_match 术语库可用但没有命中，missing 缺少数据库文件或术语表。
+def match_zotero_abstract_terms(
+        question: str,
+        sources_per_term: int = 2,
+) -> dict[str, object]:
+    """Find glossary candidates, grouping only case and separator variants.
+
+    Return matched, no_match, or missing. Limit sources per group, not meanings.
+    A case flag is true if at least one saved variant matches the letter case.
+    """
+    if sources_per_term < 1:
+        raise ValueError("sources_per_term 必须大于等于 1")
+    # 缺库是可回退的状态，不在问答中顺手建库。
+    # 保留原问题，供插件记录这批候选对应哪次输入。
+    # dict[str, object] 表示键是字符串、值可以是任何类型。
+    result: dict[str, object] = {
+        "source_kind": "zotero_abstract_terms",
+        "source_field": "abstract",
+        "question": question,
+        "status": "missing",
+        "reason": "database_missing",
+        "match_count": 0,
+        "matches": [],
+    }
+    # 文件不存在时直接返回上面的 missing 结果；下面的 lookup 函数在这里报错，用途不同。
+    if not ABSTRACT_GLOSSARY_DB.is_file():
+        return result
+    uri = ABSTRACT_GLOSSARY_DB.resolve().as_uri() + "?mode=ro"
+    # 一次只读事务读取同一版术语库，不访问 Zotero，也不打开 PDF。
+    # groups 的键是归一键元组，值是属于这一组的所有数据库行。
+    groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
+    # 只读打开、Row 行格式、BEGIN 读事务和查表是否存在，写法都与下面的 lookup 函数相同。
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN")
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'abstract_terms'"
+        ).fetchone() is None:
+            # 表不存在时只改 reason，status 仍是 missing；return 会先经过 with 关闭连接。
+            result["reason"] = "table_missing"
+            return result
+        # 三引号字符串可以跨多行；ORDER BY 固定顺序，保证每次分组和代表写法都一样。
+        for row in connection.execute("""
+            SELECT short_form, long_form, library, item_key, title, doi,
+                   abstract_sha256, evidence, start_char, end_char
+            FROM abstract_terms
+            ORDER BY short_form, long_form, library, item_key, start_char, end_char
+        """):
+            # 归一键只负责分组；原始写法、摘要证据、哈希和位置都不改。
+            key = abstract_term_group_key(row["short_form"], row["long_form"])
+            # setdefault：键不存在时先放入空列表并返回它，存在时返回已有列表；append 再把这一行加进去。
+            groups.setdefault(key, []).append(row)
+    matches: list[dict[str, object]] = []
+    # values() 只取字典的值，也就是每一组的行列表。
+    for sources in groups.values():
+        variants: list[dict[str, str]] = []
+        # 同一种写法可能出自多篇论文；seen 记录已处理的 (缩写, 全称)，每种写法只匹配一次。
+        seen: set[tuple[str, str]] = set()
+        # mentions 的键是 (字段, 起点, 终点)，几种写法命中问题里同一位置时只保留一条。
+        mentions: dict[tuple[str, int, int], AbstractTermMention] = {}
+        for source in sources:
+            pair = (source["short_form"], source["long_form"])
+            if pair in seen:
+                continue
+            seen.add(pair)
+            variants.append({"short_form": pair[0], "long_form": pair[1]})
+            # 逐个原始变体匹配，不能拿归一键代替原文判断大小写。
+            # *pair 把元组拆成两个参数，相当于传入 pair[0] 和 pair[1]。
+            for mention in find_abstract_term_mentions(question, *pair):
+                position = (
+                    mention["matched_field"], mention["start_char"], mention["end_char"],
+                )
+                # get 查不到时返回 None，不会像 mentions[position] 那样报 KeyError。
+                previous = mentions.get(position)
+                if previous is None:
+                    mentions[position] = mention
+                elif mention["case_exact"]:
+                    # 同一位置只返回一次；任一原始变体大小写一致就标为 True。
+                    previous["case_exact"] = True
+        # 这一组的所有写法都没出现在问题里，就不放进结果；空字典视为假。
+        if not mentions:
+            continue
+        # 顶层保留排序后的第一种原始写法，便于兼容调用方；不是模型选义结果。
+        # variants 列出全部原始写法，出处中也保留各自对应的缩写和全称。
+        matches.append({
+            "short_form": variants[0]["short_form"],
+            "long_form": variants[0]["long_form"],
+            "variants": variants,
+            # sorted 按 key 返回的元组排序：先比起点，再比终点，最后比字段名。
+            # lambda item: (...) 是只有一个表达式的匿名函数，item 是每一条 mention。
+            "mentions": sorted(mentions.values(), key=lambda item: (
+                item["start_char"], item["end_char"], item["matched_field"],
+            )),
+            "source_count": len(sources),
+            "sources_truncated": len(sources) > sources_per_term,
+            # sources[:n] 取前 n 条；dict(source) 把 sqlite3.Row 转成普通字典，才能作为 JSON 返回。
+            "sources": [dict(source) for source in sources[:sources_per_term]],
+        })
+    # 只限制每组展示的出处数，不用全局 top_k 丢掉其他候选含义。
+    # 数据库损坏或字段不兼容仍然抛错，不能伪装成 no_match。
+    # update 用关键字参数一次改写多个键，没写到的键保持原值。
+    # A if 条件 else B：条件成立取 A，否则取 B；matches 为空列表时取 no_match。
+    result.update(
+        status="matched" if matches else "no_match",
+        reason="",
+        match_count=len(matches),
+        matches=matches,
+    )
+    return result
+
 
 # 注册给 Harness 的查询工具：按缩写查全称和出处。同一缩写有多个全称时，每条保留自己的出处。
 def lookup_zotero_abstract_abbreviations(
